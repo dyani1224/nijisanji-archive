@@ -5,6 +5,23 @@ export function clock(sec: number) {
   return h ? `${h}:${mm}:${rr}` : `${m}:${rr}`;
 }
 
+/** "12:34", "1:02:03" → 초. 콜론 없이 숫자만 적으면 뒤 두 자리가 초, 그 앞 두 자리가 분("1234" → 12:34). 틀리면 null. */
+export function parseClock(text: string) {
+  const t = text.trim();
+  if (/^\d+(:\d{1,2}){1,2}$/.test(t)) {
+    const parts = t.split(":").map(Number);
+    if (parts.slice(1).some(n => n > 59)) return null;
+    return parts.reduce((a, n) => a * 60 + n, 0);
+  }
+  if (/^\d{1,6}$/.test(t)) {
+    const n = Number(t);
+    const s = n % 100, m = Math.floor(n / 100) % 100, h = Math.floor(n / 10000);
+    if (s > 59 || m > 59) return null;
+    return h * 3600 + m * 60 + s;
+  }
+  return null;
+}
+
 export function dateKo(iso: string) {
   const d = new Date(iso);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
