@@ -1,4 +1,4 @@
-export type Category = "cover" | "karaoke" | "live" | "other";
+import { classify, type Category, type YtVideoType } from "../shared/category";
 
 export type FetchedVideo = {
   youtubeId: string;
@@ -7,24 +7,26 @@ export type FetchedVideo = {
   duration: number;
   liveStatus: "none" | "live" | "upcoming";
   isLive: boolean;
+  ytType: YtVideoType;
   category: Category;
+};
+
+export type PlaylistInfo = {
+  id: string;
+  title: string;
+  thumbnail: string;
+  itemCount: number;
+};
+
+export type FetchResult = {
+  videos: FetchedVideo[];
+  nextPageToken?: string;
+  playlists?: PlaylistInfo[];
 };
 
 export type ChannelInfo = { channelId: string; name: string; avatar: string };
 
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
-
-const KARAOKE = /歌枠|カラオケ|karaoke|歌配信|歌雑談|歌回|singing|sing stream|うたわく|歌謡/i;
-const COVER = /歌ってみた|歌わせて|cover|カバー|covered|オリジナル|original song|\bmv\b|music video|【mv/i;
-const LIVE_WORDS = /配信|生放送|雑談|同時視聴|ゲーム|live|stream|枠|archive|アーカイブ|#\d+|part\s*\d+/i;
-
-export function classify(title: string, isLive: boolean, hasLiveInfo: boolean): Category {
-  if (KARAOKE.test(title)) return "karaoke";
-  if (COVER.test(title)) return "cover";
-  if (isLive) return "live";
-  if (!hasLiveInfo && LIVE_WORDS.test(title)) return "live";
-  return "other";
-}
 
 const decode = (s: string) =>
   s.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'")
@@ -94,7 +96,7 @@ const isoDuration = (s: string) => {
   return (Number(m[1] ?? 0) * 86400) + (Number(m[2] ?? 0) * 3600) + (Number(m[3] ?? 0) * 60) + Number(m[4] ?? 0);
 };
 
-async function viaRss(channelId: string): Promise<FetchedVideo[]> {
+async function viaRss(channelId: string): Promise<FetchResult> {
   const r = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`);
   if (!r.ok) throw new Error("유튜브에서 영상 목록을 가져오지 못했어요");
   const xml = await r.text();
@@ -104,51 +106,140 @@ async function viaRss(channelId: string): Promise<FetchedVideo[]> {
     const title = decode(e.match(/<title>([^<]*)</)?.[1] ?? "");
     const pub = e.match(/<published>([^<]+)</)?.[1];
     if (!id || !pub) continue;
-    out.push({ youtubeId: id, title, publishedAt: new Date(pub).toISOString(), duration: 0, liveStatus: "none", isLive: false, category: classify(title, false, false) });
+    const isShorts = /#shorts/i.test(title);
+    out.push({
+      youtubeId: id,
+      title,
+      publishedAt: new Date(pub).toISOString(),
+      duration: 0,
+      liveStatus: "none",
+      isLive: false,
+      ytType: isShorts ? "shorts" : "video",
+      category: classify(title, false, isShorts),
+    });
   }
-  return out;
+  return { videos: out };
 }
 
-async function viaApi(channelId: string, key: string, pages: number): Promise<FetchedVideo[]> {
-  const playlist = "UU" + channelId.slice(2);
-  const ids: string[] = [];
+type VideoDetailResponse = {
+  items?: {
+    id: string;
+    snippet: { title: string; publishedAt: string; liveBroadcastContent?: string };
+    contentDetails: { duration: string };
+    liveStreamingDetails?: { actualStartTime?: string; scheduledStartTime?: string };
+  }[];
+};
+
+async function fetchShortsIds(channelId: string, key: string): Promise<Set<string>> {
+  const shortsPlaylist = "UUSH" + channelId.slice(2);
+  const ids = new Set<string>();
   let token = "";
-  for (let i = 0; i < pages; i++) {
-    const r = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=${playlist}&key=${key}${token ? `&pageToken=${token}` : ""}`);
-    if (!r.ok) throw new Error("YouTube API 키가 올바르지 않거나 사용 한도를 넘었어요");
-    const j = (await r.json()) as { items: { contentDetails: { videoId: string } }[]; nextPageToken?: string };
-    ids.push(...j.items.map(x => x.contentDetails.videoId));
+  for (let i = 0; i < 10; i++) {
+    const r = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=${shortsPlaylist}&key=${key}${token ? `&pageToken=${encodeURIComponent(token)}` : ""}`);
+    if (!r.ok) break;
+    const j = (await r.json()) as { items?: { contentDetails?: { videoId?: string } }[]; nextPageToken?: string };
+    for (const x of j.items ?? []) {
+      if (x.contentDetails?.videoId) ids.add(x.contentDetails.videoId);
+    }
     if (!j.nextPageToken) break;
     token = j.nextPageToken;
   }
-  const out: FetchedVideo[] = [];
-  for (let i = 0; i < ids.length; i += 50) {
-    const r = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,liveStreamingDetails&id=${ids.slice(i, i + 50).join(",")}&key=${key}`);
+  return ids;
+}
+
+async function fetchChannelPlaylists(channelId: string, key: string): Promise<PlaylistInfo[]> {
+  const playlists: PlaylistInfo[] = [];
+  let token = "";
+  for (let i = 0; i < 4; i++) {
+    const r = await fetch(`https://www.googleapis.com/youtube/v3/playlists?part=snippet,contentDetails&channelId=${channelId}&maxResults=50&key=${key}${token ? `&pageToken=${encodeURIComponent(token)}` : ""}`);
+    if (!r.ok) break;
+    const j = (await r.json()) as {
+      items?: {
+        id: string;
+        snippet: { title: string; thumbnails?: { medium?: { url: string }; default?: { url: string } } };
+        contentDetails?: { itemCount?: number };
+      }[];
+      nextPageToken?: string;
+    };
+    for (const p of j.items ?? []) {
+      playlists.push({
+        id: p.id,
+        title: p.snippet.title,
+        thumbnail: p.snippet.thumbnails?.medium?.url ?? p.snippet.thumbnails?.default?.url ?? "",
+        itemCount: p.contentDetails?.itemCount ?? 0,
+      });
+    }
+    if (!j.nextPageToken) break;
+    token = j.nextPageToken;
+  }
+  return playlists;
+}
+
+async function viaApi(channelId: string, key: string, pages: number, startToken = ""): Promise<FetchResult> {
+  const playlist = "UU" + channelId.slice(2);
+  const ids: string[] = [];
+  let token = startToken;
+  let nextPageToken: string | undefined;
+
+  const sideTasks = !startToken
+    ? Promise.all([fetchShortsIds(channelId, key), fetchChannelPlaylists(channelId, key)])
+    : Promise.resolve([new Set<string>(), undefined] as const);
+
+  const maxLoop = Math.min(Math.max(pages, 1), 10);
+  for (let i = 0; i < maxLoop; i++) {
+    const r = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=contentDetails&maxResults=50&playlistId=${playlist}&key=${key}${token ? `&pageToken=${encodeURIComponent(token)}` : ""}`);
     if (!r.ok) throw new Error("YouTube API 키가 올바르지 않거나 사용 한도를 넘었어요");
-    const j = (await r.json()) as { items: {
-      id: string;
-      snippet: { title: string; publishedAt: string; liveBroadcastContent?: string };
-      contentDetails: { duration: string };
-      liveStreamingDetails?: { actualStartTime?: string; scheduledStartTime?: string };
-    }[] };
-    for (const v of j.items) {
+    const j = (await r.json()) as { items?: { contentDetails?: { videoId?: string } }[]; nextPageToken?: string };
+    for (const x of j.items ?? []) {
+      if (x.contentDetails?.videoId) ids.push(x.contentDetails.videoId);
+    }
+    nextPageToken = j.nextPageToken;
+    if (!nextPageToken) break;
+    token = nextPageToken;
+  }
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += 50) {
+    chunks.push(ids.slice(i, i + 50));
+  }
+
+  const [detailResults, [shortsSet, playlists]] = await Promise.all([
+    Promise.all(
+      chunks.map(async chunk => {
+        const r = await fetch(`https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,liveStreamingDetails&id=${chunk.join(",")}&key=${key}`);
+        if (!r.ok) throw new Error("YouTube API 키가 올바르지 않거나 사용 한도를 넘었어요");
+        return (await r.json()) as VideoDetailResponse;
+      })
+    ),
+    sideTasks,
+  ]);
+
+  const out: FetchedVideo[] = [];
+  for (const j of detailResults) {
+    for (const v of j.items ?? []) {
       const ld = v.liveStreamingDetails;
       const bc = v.snippet.liveBroadcastContent;
       const isLive = !!ld;
+      const dur = isoDuration(v.contentDetails.duration);
+      const isShorts = !isLive && (shortsSet.has(v.id) || (dur > 0 && dur <= 180 && /#shorts/i.test(v.snippet.title)));
+      const ytType: YtVideoType = isLive ? "live" : isShorts ? "shorts" : "video";
+
       out.push({
         youtubeId: v.id,
         title: v.snippet.title,
         publishedAt: new Date(ld?.actualStartTime ?? ld?.scheduledStartTime ?? v.snippet.publishedAt).toISOString(),
-        duration: isoDuration(v.contentDetails.duration),
+        duration: dur,
         liveStatus: bc === "live" ? "live" : bc === "upcoming" ? "upcoming" : "none",
         isLive,
-        category: classify(v.snippet.title, isLive, true),
+        ytType,
+        category: classify(v.snippet.title, isLive, isShorts),
       });
     }
   }
-  return out;
+
+  return { videos: out, nextPageToken, playlists };
 }
 
-export function fetchVideos(channelId: string, key: string | undefined, pages = 1) {
-  return key ? viaApi(channelId, key, pages) : viaRss(channelId);
+export function fetchVideos(channelId: string, key: string | undefined, pages = 10, pageToken = "") {
+  return key ? viaApi(channelId, key, pages, pageToken) : viaRss(channelId);
 }
