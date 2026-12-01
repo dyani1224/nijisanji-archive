@@ -5,15 +5,6 @@ export function clock(sec: number) {
   return h ? `${h}:${mm}:${rr}` : `${m}:${rr}`;
 }
 
-/** "12:34", "1:02:03", "754" → 초. 알 수 없으면 null. */
-export function parseClock(text: string) {
-  const t = text.trim();
-  if (!/^\d+(:\d{1,2}){0,2}$/.test(t)) return null;
-  const parts = t.split(":").map(Number);
-  if (parts.length > 1 && parts.slice(1).some(n => n > 59)) return null;
-  return parts.reduce((a, n) => a * 60 + n, 0);
-}
-
 export function dateKo(iso: string) {
   const d = new Date(iso);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;

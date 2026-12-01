@@ -4,7 +4,7 @@ import { Link, useParams } from "react-router";
 import Player, { type PlayerHandle } from "../components/Player";
 import { Avatar, HeartButton, PageHead } from "../components/ui";
 import { createStamp, CATEGORY_LABEL, deleteStamp, errText, getVideo, updateStamp, updateVideo, useFetch, type Category, type Stamp } from "../lib/client";
-import { clock, dateKo, parseClock } from "../lib/format";
+import { clock, dateKo } from "../lib/format";
 
 export default function VideoDetail() {
   const { id = "" } = useParams();
@@ -15,7 +15,20 @@ export default function VideoDetail() {
   const [memo, setMemo] = useState("");
   const [memoState, setMemoState] = useState("");
   const [stamps, setStamps] = useState<Stamp[]>([]);
-  const [time, setTime] = useState("");
+  const [hms, setHms] = useState({ h: "", m: "", s: "" });
+  const setPart = (k: "h" | "m" | "s") => (e: React.ChangeEvent<HTMLInputElement>) =>
+    setHms(p => ({ ...p, [k]: e.target.value.replace(/\D/g, "").slice(0, 2) }));
+  const toSeconds = () => {
+    const { h, m, s } = hms;
+    if (!h && !m && !s) return null;
+    const H = Number(h || 0), M = Number(m || 0), S = Number(s || 0);
+    if (M > 59 || S > 59) return null;
+    return H * 3600 + M * 60 + S;
+  };
+  const fillFromPlayer = () => {
+    const t = Math.floor(player.current?.time() ?? 0);
+    setHms({ h: t >= 3600 ? String(Math.floor(t / 3600)) : "", m: String(Math.floor((t % 3600) / 60)), s: String(t % 60) });
+  };
   const [note, setNote] = useState("");
   const [msg, setMsg] = useState("");
 
@@ -43,12 +56,12 @@ export default function VideoDetail() {
   };
   const addStamp = async (e: React.FormEvent) => {
     e.preventDefault();
-    const sec = parseClock(time);
-    if (sec === null) { setMsg("시간은 12:34 또는 1:02:03 형식으로 적어 주세요"); return; }
+    const sec = toSeconds();
+    if (sec === null) { setMsg("시·분·초는 숫자로 적어 주세요. 분과 초는 59 이하예요"); return; }
     try {
       const row = await createStamp(v.id, sec, note);
       setStamps(s => [...s, row].sort((a, b) => a.seconds - b.seconds || a.id - b.id));
-      setTime(""); setNote(""); setMsg("");
+      setHms({ h: "", m: "", s: "" }); setNote(""); setMsg("");
     } catch (err) { setMsg(errText(err)); }
   };
   const editNote = async (s: Stamp, text: string) => {
@@ -88,12 +101,17 @@ export default function VideoDetail() {
         <div className="px-4 pt-6 md:px-0 md:pt-0">
           <h3 className="text-sm font-semibold">타임스탬프</h3>
           <form onSubmit={addStamp} className="mt-2 flex flex-wrap gap-2">
-            <input value={time} onChange={e => setTime(e.target.value)} aria-label="시간" placeholder="12:34" inputMode="numeric"
-              className="h-control w-24 rounded-control border border-line-strong bg-field px-3 tabular-nums" />
-            <button type="button" onClick={() => setTime(clock(player.current?.time() ?? 0))} className="h-control rounded-control border border-line px-3 text-sm hover:bg-ground-2">현재 위치</button>
+            {([["h", "시"], ["m", "분"], ["s", "초"]] as const).map(([k, label]) => (
+              <label key={k} className="flex items-center gap-1 text-sm text-ink-2">
+                <input value={hms[k]} onChange={setPart(k)} inputMode="numeric" aria-label={label} placeholder="0" maxLength={2}
+                  className="h-control w-14 rounded-control border border-line-strong bg-field px-2 text-center tabular-nums" />
+                {label}
+              </label>
+            ))}
+            <button type="button" onClick={fillFromPlayer} className="h-control rounded-control border border-line px-3 text-sm hover:bg-ground-2">현재 위치</button>
             <input value={note} onChange={e => setNote(e.target.value)} aria-label="메모" placeholder="메모" maxLength={500}
               className="h-control min-w-0 flex-1 basis-40 rounded-control border border-line-strong bg-field px-3" />
-            <button type="submit" disabled={!time.trim()} className="h-control rounded-control bg-accent px-4 font-medium text-on-accent disabled:opacity-40">추가</button>
+            <button type="submit" disabled={toSeconds() === null} className="h-control rounded-control bg-accent px-4 font-medium text-on-accent disabled:opacity-40">추가</button>
           </form>
           {msg && <p role="alert" className="mt-2 text-sm text-danger">{msg}</p>}
           {stamps.length === 0 && <p className="mt-3 text-sm text-ink-3">기록한 타임스탬프가 없어요.</p>}
